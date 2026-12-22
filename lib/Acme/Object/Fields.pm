@@ -43,6 +43,26 @@ Acme::Object::Fields - read the fields of objects made with perl's class feature
     my $x    = field_value $object, '$x', user => "move";     # the $x that move uses
     my $dump = dump_object $point;                            # plain data for a dumper
 
+    # $dump holds the following. Its files and lines are undef, because the
+    # fields above have no default value.
+    {
+        class  => "Point3D",
+        fields => [
+            {
+                slot => 0, name => '$x', class => "Point",
+                file => undef, line => undef, users => [], value => 1,
+            },
+            {
+                slot => 1, name => '@tags', class => "Point",
+                file => undef, line => undef, users => [], value => [],
+            },
+            {
+                slot => 2, name => '$z', class => "Point3D",
+                file => undef, line => undef, users => [], value => 3,
+            },
+        ],
+    }
+
 =head1 DESCRIPTION
 
 Objects of classes made with C<use feature 'class'> keep their fields in
