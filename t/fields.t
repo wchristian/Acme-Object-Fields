@@ -9,12 +9,20 @@ run();
 done_testing;
 
 sub run {
+
+    # Collect warnings, because strictures 2 leaves perl's internal warnings
+    # non-fatal, and those are the ones that reference counting errors in the
+    # XS code cause.
+    my @warnings;
+    local $SIG{__WARN__} = sub ($warning) { push @warnings, $warning; warn $warning };
+
     test_names_and_classes();
     test_lines_and_files();
     test_users();
     test_refs();
     test_field_value();
     test_dump_object();
+    is \@warnings, [], "Acme::Object::Fields causes no warnings in any of these tests";
     return;
 }
 
@@ -68,11 +76,23 @@ sub test_users {
     is [ field_users +Derived->new ], [ ["ADJUST"], ["get_derived"] ],
       "field_users lists the methods of the class that declared each field";
 
-    # perl knows :writer from 5.42 on.
+    my $anonymous = Anonymous->new;
+    my ( undef, $default_line ) = $anonymous->getter->($anonymous);
+    my ( undef, $made_line )    = $anonymous->maker->($anonymous);
+    is [ field_users $anonymous ],
+      [ ["__ANON__ at line $default_line"], [ "__ANON__ at line $made_line", "maker" ],
+        ["getter"] ],
+      "field_users lists anonymous methods with the line of their first statement";
+
+    # perl knows :writer and lexical methods from 5.42 on.
     return if $] < 5.042;
     die $@ unless    #
       eval q{ class Written { field $first = 1; field $w :reader :writer; } 1 };
     is [ field_users +Written->new ], [ [], [qw( set_w w )] ], "field_users lists :writer methods";
+    die $@ unless    #
+      eval q{ class Lexical { field $secret = 1; my method peek { $secret } } 1 };
+    is [ field_users +Lexical->new ], [ ["peek"] ],
+      "field_users lists lexical methods by their name";
     return;
 }
 
@@ -246,6 +266,16 @@ class Base {
 class Derived : isa(Base) {
     field $derived = 2;
     method get_derived { $derived }
+}
+
+class Anonymous {
+    field $in_default      = 1;
+    field $in_made         = 2;
+    field $getter : reader = method { ( $in_default, __LINE__ ) };
+
+    method maker {
+        method { ( $in_made, __LINE__ ) }
+    }
 }
 
 class Inner {

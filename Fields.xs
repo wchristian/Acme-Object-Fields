@@ -119,17 +119,23 @@ S_is_accessor_xsub(XSUBADDR_t xsub)
     return FALSE;
 }
 
+static bool
+S_is_methstart(const OP *o)
+{
+    return o->op_type == OP_METHSTART;
+}
+
 static const OP *
-S_find_methstart(const OP *o)
+S_find_op(const OP *o, bool (*wanted)(const OP *))
 {
     const OP *kid;
 
-    if (o->op_type == OP_METHSTART)
+    if (wanted(o))
         return o;
     if (!(o->op_flags & OPf_KIDS))
         return NULL;
     for (kid = cUNOPx(o)->op_first; kid; kid = OpSIBLING(kid)) {
-        const OP *found = S_find_methstart(kid);
+        const OP *found = S_find_op(kid, wanted);
 
         if (found)
             return found;
@@ -137,30 +143,67 @@ S_find_methstart(const OP *o)
     return NULL;
 }
 
-/* Pushes name onto the list of each field slot that cv uses. Every method
- * and ADJUST block starts with an OP_METHSTART, whose aux data lists the
- * fields that the body uses, closures inside it included: a count, the
- * highest slot index, then a pair of pad index and slot index per field.
- * The pad names can't serve here, because the :reader methods of perl 5.40
- * to 5.44 have a plain pad name for their field. Accessor XSUBs have no
- * ops, and keep their slot index in CvXSUBANY. */
+/* Checks only the object's own class, because perl copies the ADJUST blocks
+ * of a base class into the list of each subclass. */
+static bool
+S_is_adjust_block(pTHX_ SV *object, CV *cv)
+{
+    AV *blocks = HvAUX(SvSTASH(object))->xhv_class_adjust_blocks;
+    SSize_t i;
+
+    for (i = 0; blocks && i <= AvFILL(blocks); i++)
+        if ((CV *)AvARRAY(blocks)[i] == cv)
+            return TRUE;
+    return FALSE;
+}
+
+/* Returns the name under which field_users lists a method: ADJUST for
+ * ADJUST blocks, which perl compiles as anonymous subs, "__ANON__ at line N"
+ * for anonymous methods, with the line of their first statement, and the
+ * plain name for all others, lexical methods included. */
+static SV *
+S_user_name(pTHX_ SV *object, CV *cv)
+{
+    const OP *cop;
+    SV *name;
+
+    if (S_is_adjust_block(aTHX_ object, cv))
+        return newSVpvs_flags("ADJUST", SVs_TEMP);
+    name = cv_name(cv, NULL, CV_NAME_NOTQUAL);
+    if (CvANON(cv) && (cop = S_find_op(CvROOT(cv), S_is_cop)))
+        sv_catpvf(name, " at line %" UVuf, (UV)CopLINE((const COP *)cop));
+    return name;
+}
+
+/* Pushes the name of cv onto the list of each field slot that cv uses.
+ * Every method and ADJUST block starts with an OP_METHSTART, whose aux data
+ * lists the fields that the body uses, closures inside it included: a
+ * count, the highest slot index, then a pair of pad index and slot index
+ * per field. The pad names can't serve here, because the :reader methods of
+ * perl 5.40 to 5.44 have a plain pad name for their field. Those methods
+ * also lack the method flag, so subs without it are checked as well; only
+ * methods have an OP_METHSTART. Accessor XSUBs have no ops, and keep their
+ * slot index in CvXSUBANY. */
 static void
-S_add_cv_to_slots(pTHX_ CV *cv, SV *name, AV **slots, SSize_t maxfield)
+S_add_cv_to_slots(pTHX_ SV *object, CV *cv, AV **slots, SSize_t maxfield)
 {
     const OP *methstart;
     UNOP_AUX_item *aux;
+    SV *name;
     UV i;
 
     if (CvISXSUB(cv)) {
-        if (S_is_accessor_xsub(CvXSUB(cv)) && CvXSUBANY(cv).any_ssize >= 0
-            && CvXSUBANY(cv).any_ssize <= maxfield)
-            av_push(slots[CvXSUBANY(cv).any_ssize], SvREFCNT_inc_simple_NN(name));
+        SSize_t fieldix = CvXSUBANY(cv).any_ssize;
+
+        if (S_is_accessor_xsub(CvXSUB(cv)) && fieldix >= 0 && fieldix <= maxfield)
+            av_push(slots[fieldix], cv_name(cv, newSV(0), CV_NAME_NOTQUAL));
         return;
     }
-    if (!CvROOT(cv) || !(methstart = S_find_methstart(CvROOT(cv))))
+    if (!CvROOT(cv) || !(methstart = S_find_op(CvROOT(cv), S_is_methstart)))
         return;
     if (!(aux = cUNOP_AUXx(methstart)->op_aux))
         return;
+    name = S_user_name(aTHX_ object, cv);
     for (i = 0; i < aux[0].uv; i++) {
         UV fieldix = aux[2 + 2 * i + 1].uv;
 
@@ -169,47 +212,37 @@ S_add_cv_to_slots(pTHX_ CV *cv, SV *name, AV **slots, SSize_t maxfield)
     }
 }
 
+static bool
+S_in_class_chain(SV *object, HV *stash)
+{
+    HV *class;
+
+    for (class = SvSTASH(object); class; class = HvAUX(class)->xhv_class_superclass)
+        if (class == stash)
+            return TRUE;
+    return FALSE;
+}
+
 /* Fills slots[] with the names of the methods and ADJUST blocks of each
- * class in the :isa chain that use each field slot. Methods are found
- * through the class's symbol table, so lexical and anonymous methods are
- * missing. Up to perl 5.44, :reader methods lack the method flag, so every
- * sub compiled in the class is checked; only methods have an OP_METHSTART.
- * A subclass's list of ADJUST blocks also holds those of its base classes,
- * so only blocks compiled in the class itself are counted. */
+ * class in the :isa chain that use each field slot. Perl keeps no list of a
+ * class's methods, and lexical and anonymous methods aren't in its symbol
+ * table, so this checks every live sub in perl's SV arenas, the way sv.c's
+ * visit() walks them, and takes those compiled in one of the classes.
+ * Anonymous methods that close over something show up once per clone, and
+ * the Perl code removes the duplicate names. Builds with PURIFY have no
+ * arenas, so there it finds nothing. */
 static void
 S_slot_users(pTHX_ SV *object, AV **slots)
 {
     SSize_t maxfield = ObjectMAXFIELD(object);
-    SV *adjust_name = sv_2mortal(newSVpvs("ADJUST"));
-    HV *stash;
+    SV *arena;
 
-    for (stash = SvSTASH(object); stash; stash = HvAUX(stash)->xhv_class_superclass) {
-        AV *adjust_blocks = HvAUX(stash)->xhv_class_adjust_blocks;
-        STRLEN bucket;
-        SSize_t i;
+    for (arena = PL_sv_arenaroot; arena; arena = MUTABLE_SV(SvANY(arena))) {
+        SV *sv, *end = &arena[SvREFCNT(arena)];
 
-        for (bucket = 0; bucket <= HvMAX(stash); bucket++) {
-            HE *he;
-
-            for (he = HvARRAY(stash)[bucket]; he; he = HeNEXT(he)) {
-                SV *entry = HeVAL(he);
-                CV *cv = NULL;
-
-                if (SvROK(entry) && SvTYPE(SvRV(entry)) == SVt_PVCV)
-                    cv = (CV *)SvRV(entry);
-                else if (isGV_with_GP(entry))
-                    cv = GvCV((GV *)entry);
-                if (!cv || CvSTASH(cv) != stash)
-                    continue;
-                S_add_cv_to_slots(aTHX_ cv, sv_2mortal(newSVhek(HeKEY_hek(he))), slots, maxfield);
-            }
-        }
-        for (i = 0; adjust_blocks && i <= AvFILL(adjust_blocks); i++) {
-            CV *cv = (CV *)AvARRAY(adjust_blocks)[i];
-
-            if (CvSTASH(cv) == stash)
-                S_add_cv_to_slots(aTHX_ cv, adjust_name, slots, maxfield);
-        }
+        for (sv = arena + 1; sv < end; sv++)
+            if (SvTYPE(sv) == SVt_PVCV && SvREFCNT(sv) && S_in_class_chain(object, CvSTASH((CV *)sv)))
+                S_add_cv_to_slots(aTHX_ object, (CV *)sv, slots, maxfield);
     }
 }
 

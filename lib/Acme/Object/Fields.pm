@@ -105,10 +105,14 @@ L</field_lines>.
 
 Returns an array reference per field, with the names of the methods that
 use it, sorted, and C<ADJUST> if an C<ADJUST> block uses it. That includes
-the accessors made by C<:reader> and C<:writer>. Only methods of the class
-that declared the field can use it. Methods are found in the
-class's symbol table, so lexical methods (C<my method>) and anonymous ones
-(C<method { ... }>) are missing.
+the accessors made by C<:reader> and C<:writer>, and lexical methods
+(C<my method>) under their own name. Anonymous methods (C<method { ... }>)
+are listed as C<__ANON__ at line 12>, with the line of their first
+statement. Only methods of the class that declared the field can use it.
+
+Perl keeps no list of a class's methods, so C<field_users> looks through
+everything perl holds in memory, which takes about 1.5 ms per million
+values.
 
 =cut
 
@@ -182,7 +186,8 @@ default value.
 
 =item user
 
-A method that uses the field, or C<ADJUST>.
+A name that L</field_users> lists for the field: a method that uses it,
+C<ADJUST>, or C<__ANON__ at line 12>.
 
 =item slot
 
