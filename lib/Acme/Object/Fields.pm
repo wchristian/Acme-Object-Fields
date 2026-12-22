@@ -3,11 +3,16 @@ package Acme::Object::Fields;
 use strictures 2;
 use experimental qw( signatures postderef );
 use Exporter 'import';
+use Carp 'croak';
 use List::Util 1.56 qw( mesh uniq );
+use builtin qw( blessed refaddr reftype );
 
-our $VERSION = "0.001";
-our @EXPORT_OK =
-  qw( field_names field_classes field_lines field_files field_users field_refs fields );
+our $VERSION   = "0.001";
+our @EXPORT_OK = qw( field_names field_classes field_lines field_files field_users field_refs
+  fields field_value dump_object );
+
+my %IS_ASPECT = map +( $_ => 1 ), qw( class file line slot user );
+my $ASPECTS   = join ", ", sort keys %IS_ASPECT;
 
 require XSLoader;
 XSLoader::load( __PACKAGE__, $VERSION );
@@ -33,6 +38,11 @@ Acme::Object::Fields - read the fields of objects made with perl's class feature
     my @lines = field_lines $object;    # the line of each field's declaration
     my @users = field_users $object;    # the methods that use each field
 
+    use Acme::Object::Fields qw( field_value dump_object );
+    my $z    = field_value $point, '$z';                      # 3
+    my $x    = field_value $object, '$x', user => "move";     # the $x that move uses
+    my $dump = dump_object $point;                            # plain data for a dumper
+
 =head1 DESCRIPTION
 
 Objects of classes made with C<use feature 'class'> keep their fields in
@@ -40,11 +50,13 @@ slots that perl code can't reach. This module reads them, for debugging,
 dumping and comparing objects.
 
 Every function takes a reference to such an object, and dies for anything
-else. All return one entry per slot, in the order of the object's slots:
-the fields of the base class come first, then those of each subclass, each
-in the order of declaration. Call them in list context.
+else.
 
-=head1 FUNCTIONS
+=head1 FUNCTIONS FOR ALL FIELDS
+
+These return one entry per slot, in the order of the object's slots: the
+fields of the base class come first, then those of each subclass, each in
+the order of declaration. Call them in list context.
 
 =head2 field_names
 
@@ -120,5 +132,190 @@ names.
 =cut
 
 sub fields ($object) { mesh [ field_names($object) ], [ field_refs($object) ] }
+
+=head1 FUNCTIONS FOR DEBUGGING
+
+=head2 field_value
+
+    my $z    = field_value $point, '$z';
+    my $tags = field_value $point, '@tags';
+    my $x    = field_value $object, '$x', class => "Point", user => "move";
+
+Returns the value of the field with the given name, which includes the
+sigil. For an array or hash field, that is a reference to the object's live
+array or hash.
+
+An object can have several fields with the same name (see L</field_names>).
+C<field_value> then dies with a list of them and of what tells them apart.
+To pick one, add any of these after the name:
+
+=over
+
+=item class
+
+The class that declared the field.
+
+=item file, line
+
+Where the field was declared, which perl only keeps for fields with a
+default value.
+
+=item user
+
+A method that uses the field, or C<ADJUST>.
+
+=item slot
+
+The position of the field in the object, counted from 0.
+
+=back
+
+It also dies when no field matches.
+
+=cut
+
+sub field_value ( $object, $name, %wanted ) {
+    my @unknown = grep !$IS_ASPECT{$_}, sort keys %wanted;
+    croak "field_value can't pick fields by " . join( ", ", @unknown ) . ". It knows: $ASPECTS"
+      if @unknown;
+
+    my @named   = grep $_->{name} eq $name, _field_records($object);
+    my @matches = grep _has_aspects( $_, %wanted ), @named;
+    return _value( $matches[0] ) if @matches == 1;
+
+    my $class = blessed $object;
+    my $names = join ", ", uniq field_names($object);
+    croak "The $class object has no field named $name. Its fields are: $names" if not @named;
+
+    my ( $named, $matching ) = ( scalar @named, scalar @matches );
+    my $wanted = join " and ", map "$_ " . ( $wanted{$_} // "undef" ), sort keys %wanted;
+    my $list   = join "\n",    map _describe($_), @matches ? @matches : @named;
+    croak "None of the $class object's $named fields named $name has $wanted:\n$list"
+      if not @matches;
+    my $with = $wanted ? " with $wanted" : "";
+    croak "The $class object has $matching fields named $name$with."
+      . " Pick one by adding one of these to the call: $ASPECTS\n$list";
+}
+
+sub _field_records ($object) {
+    croak "Expected a reference to an object of a core class" if not _is_class_object($object);
+    my @names   = field_names($object);
+    my @classes = field_classes($object);
+    my @files   = field_files($object);
+    my @lines   = field_lines($object);
+    my @users   = field_users($object);
+    my @refs    = field_refs($object);
+    return map +{
+        slot  => $_,
+        name  => $names[$_],
+        class => $classes[$_],
+        file  => $files[$_],
+        line  => $lines[$_],
+        users => $users[$_],
+        ref   => $refs[$_],
+      },
+      0 .. $#names;
+}
+
+sub _has_aspects ( $field, %wanted ) {
+    return not grep !_has_aspect( $field, $_, $wanted{$_} ), keys %wanted;
+}
+
+sub _has_aspect ( $field, $aspect, $wanted ) {
+    return scalar grep $_ eq ( $wanted // "" ), $field->{users}->@* if $aspect eq "user";
+    return ( $field->{$aspect} // "" ) eq ( $wanted // "" );
+}
+
+# A scalar field's value is the scalar itself, and an array or hash field's
+# value is the reference to it.
+sub _value ($field) {
+    return $field->{ref} if not $field->{ref} or $field->{name} !~ /^\$/;
+    return $field->{ref}->$*;
+}
+
+sub _describe ($field) {
+    return "  slot $field->{slot}: " . join "; ", "class $field->{class}",
+      ( defined $field->{line} ? "line $field->{line} of $field->{file}"        : () ),
+      ( $field->{users}->@*    ? "used by " . join( ", ", $field->{users}->@* ) : () );
+}
+
+=head2 dump_object
+
+Returns a snapshot of the object as plain data, for a dumper such as
+L<Data::Dumper>, for comparing in tests, or for JSON:
+
+    {
+        class  => "Point3D",
+        fields => [
+            {
+                slot  => 0,
+                name  => '$x',
+                class => "Point",
+                file  => "point.pl",
+                line  => 4,
+                users => ["x"],
+                value => 1,
+            },
+            ...
+        ],
+    }
+
+Every field has the same keys. C<value> is a copy of what L</field_value>
+returns for the field, and the other keys hold what C<field_value> can
+pick fields by.
+
+The values are copies, so that the snapshot stays the same when the object
+changes later. Arrays, hashes and references in them are copied at any
+depth, and objects of core classes in them are dumped in the same way.
+Something that occurs in several places gets one copy that all the places
+share, so an object that contains itself gives a dump that contains
+itself. Everything else, such as objects of other kinds and code
+references, is not copied.
+
+=cut
+
+sub dump_object ($object) { _dump( $object, {} ) }
+
+# $seen maps the address of each original to its copy.
+sub _dump ( $object, $seen ) {
+    my @fields = _field_records($object);
+    my $dump   = $seen->{ refaddr $object } = { class => blessed $object };
+    $dump->{fields} = [ map _field_dump( $_, $seen ), @fields ];
+    return $dump;
+}
+
+sub _field_dump ( $field, $seen ) {
+    return {
+        $field->%{qw( slot name class file line users )},
+        value => _snapshot( _value($field), $seen ),
+    };
+}
+
+sub _snapshot ( $value, $seen ) {
+    return $value unless    #
+      my $type = reftype $value;
+    return $value
+      if blessed $value ? !_is_class_object($value) : $type !~ /^(?:ARRAY|HASH|SCALAR|REF)$/;
+
+    my $address = refaddr $value;
+    return $seen->{$address}      if $seen->{$address};
+    return _dump( $value, $seen ) if blessed $value;
+
+    # Register each copy before filling it, so that a structure that
+    # contains itself finds the copy instead of recursing forever.
+    if ( $type eq "ARRAY" ) {
+        my $copy = $seen->{$address} = [];
+        push $copy->@*, _snapshot( $_, $seen ) for $value->@*;
+        return $copy;
+    }
+    if ( $type eq "HASH" ) {
+        my $copy = $seen->{$address} = {};
+        $copy->{$_} = _snapshot( $value->{$_}, $seen ) for keys $value->%*;
+        return $copy;
+    }
+    my $copy = $seen->{$address} = \my $target;
+    $target = _snapshot( $value->$*, $seen );
+    return $copy;
+}
 
 1;

@@ -3,19 +3,29 @@
 #include "perl.h"
 #include "XSUB.h"
 
-/* Returns the object a reference points to, and croaks unless it is an
- * instance of a class made with perl's class feature. */
+/* Returns the object a reference points to if it is an instance of a class
+ * made with perl's class feature, and NULL otherwise. The class is
+ * checked as well, because an SV of this type can be blessed into any
+ * package, as Tuple::Munge's tuples are. */
 static SV *
-S_class_object(pTHX_ SV *ref)
+S_class_object_or_null(pTHX_ SV *ref)
 {
     SV *object;
     HV *stash;
 
     if (!SvROK(ref) || SvTYPE(object = SvRV(ref)) != SVt_PVOBJ)
-        croak("Expected a reference to an object of a core class");
+        return NULL;
     stash = SvSTASH(object);
-    if (!stash || !HvSTASH_IS_CLASS(stash))
-        croak("Expected an object blessed into a core class");
+    return stash && HvSTASH_IS_CLASS(stash) ? object : NULL;
+}
+
+static SV *
+S_class_object(pTHX_ SV *ref)
+{
+    SV *object = S_class_object_or_null(aTHX_ ref);
+
+    if (!object)
+        croak("Expected a reference to an object of a core class");
     return object;
 }
 
@@ -289,6 +299,13 @@ _field_users(SV *ref)
         PUSHs(sv_2mortal(newRV_noinc((SV *)slots[i])));
     }
     S_slot_users(aTHX_ object, slots);
+
+bool
+_is_class_object(SV *ref)
+  CODE:
+    RETVAL = cBOOL(S_class_object_or_null(aTHX_ ref));
+  OUTPUT:
+    RETVAL
 
 void
 _register_accessor(CV *accessor)
