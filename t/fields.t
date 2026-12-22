@@ -2,13 +2,16 @@
 use strictures 2;
 use Test2::V0;
 use experimental qw( signatures postderef class );
-use Acme::Object::Fields qw( field_names field_classes field_refs fields );
+use Acme::Object::Fields
+  qw( field_names field_classes field_lines field_files field_users field_refs fields );
 
 run();
 done_testing;
 
 sub run {
     test_names_and_classes();
+    test_lines_and_files();
+    test_users();
     test_refs();
     return;
 }
@@ -37,6 +40,38 @@ sub test_names_and_classes {
 sub at_this_file ($message) {
     my $file = __FILE__;
     return qr/^\Q$message\E at \Q$file\E line \d+\.$/;
+}
+
+sub test_lines_and_files {
+    my $lines = Lines->new;
+    my ( $first_line, undef, undef, $last_line ) = field_refs $lines;
+    is [ field_lines $lines ], [ $first_line->$*, undef, undef, $last_line->$* ],
+      "field_lines gives the line of each field with a default, and undef for the others";
+    is [ field_files $lines ], [ __FILE__, undef, undef, __FILE__ ],
+      "field_files gives the file of each field with a default, and undef for the others";
+
+    my $lines_child = LinesChild->new;
+    my $child_line  = ( field_refs $lines_child )[4];
+    is [ field_lines $lines_child ],
+      [ $first_line->$*, undef, undef, $last_line->$*, $child_line->$* ],
+      "field_lines gives the lines of base class fields before the subclass's";
+    return;
+}
+
+sub test_users {
+    is [ field_users +Nested->new ], [ ["meep"], [qw( marp moop )], [qw( ADJUST get_y )] ],
+      "field_users tells apart fields with the same name by the methods that use them";
+    is [ field_users +Point3D->new ], [ ["x"], [], [], [], [] ],
+      "field_users lists :reader methods, and nothing for fields that no method uses";
+    is [ field_users +Derived->new ], [ ["ADJUST"], ["get_derived"] ],
+      "field_users lists the methods of the class that declared each field";
+
+    # perl knows :writer from 5.42 on.
+    return if $] < 5.042;
+    die $@ unless    #
+      eval q{ class Written { field $first = 1; field $w :reader :writer; } 1 };
+    is [ field_users +Written->new ], [ [], [qw( set_w w )] ], "field_users lists :writer methods";
+    return;
 }
 
 sub test_refs {
@@ -72,3 +107,43 @@ class Shadow : isa(Point) {
 class Empty { }
 
 class EmptyChild : isa(Point) { }
+
+class Lines {
+    field $first = __LINE__;
+    field $without_default;
+    field @list;
+    field $last = __LINE__;
+}
+
+class LinesChild : isa(Lines) {
+    field $child = __LINE__;
+}
+
+class Nested {
+    {
+        field $x = 1;
+        method meep { $x }
+    }
+    {
+        field $x = 2;
+        method marp { $x }
+
+        method moop {
+            sub { $x }
+        }
+    }
+    field $y = 3;
+    ADJUST { $y++ }
+    method get_y { $y }
+    method none  { 1 }
+}
+
+class Base {
+    field $base = 1;
+    ADJUST { $base++ }
+}
+
+class Derived : isa(Base) {
+    field $derived = 2;
+    method get_derived { $derived }
+}
